@@ -1,4 +1,5 @@
 import logging
+import os
 from functools import partial
 import typing as t
 
@@ -24,6 +25,104 @@ from ..common.simulation import GroupManager, make_propagators, tilt_propagators
 
 
 logger = logging.getLogger(__name__)
+
+# Target fraction of GPU memory phaser should occupy.
+_GPU_MEM_TARGET = 0.80
+
+
+def _jax_free_bytes() -> t.Optional[int]:
+    """Return estimated free bytes on the default JAX GPU device, or None."""
+    try:
+        import jax
+        device = jax.devices()[0]
+        stats = device.memory_stats()
+        if stats is None:
+            return None
+        # 'bytes_limit' is total, 'bytes_in_use' is currently allocated
+        limit = stats.get('bytes_limit')
+        in_use = stats.get('bytes_in_use', 0)
+        if limit is None:
+            return None
+        return int(limit * _GPU_MEM_TARGET) - int(in_use)
+    except Exception:
+        return None
+
+
+def auto_grouping(
+    state: ReconsState,
+    probe_modes: int,
+    dtype: t.Type[numpy.floating],
+) -> int:
+    """
+    Choose the largest minibatch size that keeps live tensors for one group
+    within `_GPU_MEM_TARGET` of available GPU memory.
+
+    Live tensors per group member during the forward+backward pass:
+      - object cutout:  (n_slices, Ny, Nx) complex
+      - probe (shifted): (probe_modes, Ny, Nx) complex
+      - model wavefield: (probe_modes, Ny, Nx) complex  (×2 for grad)
+    We account for 3 copies total (forward activations + gradient) plus
+    object/probe/pattern which are fixed.
+    """
+    free = _jax_free_bytes()
+    if free is None or free <= 0:
+        logger.warning("Could not query GPU free memory; using default grouping=64.")
+        return 64
+
+    probe_shape = state.probe.data.shape  # (modes, Ny, Nx)
+    n_slices = max(1, len(state.object.thicknesses))
+    Ny, Nx = probe_shape[-2], probe_shape[-1]
+
+    itemsize = numpy.dtype(dtype).itemsize * 2  # complex
+    # Per-scan-position live bytes (3 copies: acts + 2 grad buffers)
+    per_pos = 3 * itemsize * (
+        n_slices * Ny * Nx     # object cutout
+        + probe_modes * Ny * Nx  # shifted probe
+        + probe_modes * Ny * Nx  # model wavefield
+    )
+
+    grouping = max(1, int(free // per_pos))
+    n_scan = int(numpy.prod(state.scan.shape[:-1]))
+    grouping = min(grouping, n_scan)
+    logger.info(
+        f"auto_grouping: free={free/2**30:.1f} GiB, "
+        f"per_pos={per_pos/2**20:.1f} MiB → grouping={grouping}"
+    )
+    return grouping
+
+
+def auto_buffer_n_groups(
+    patterns: NDArray[numpy.floating],
+    n_groups: int,
+    grouping: int,
+) -> int:
+    """
+    If the full pattern dataset fits in `_GPU_MEM_TARGET` of free GPU memory,
+    return n_groups so stream_patterns pre-loads everything. Otherwise return
+    a heuristic large buffer.
+    """
+    free = _jax_free_bytes()
+    if free is None:
+        return 2
+
+    dataset_bytes = patterns.nbytes
+    if dataset_bytes <= free:
+        logger.info(
+            f"auto_buffer_n_groups: full dataset ({dataset_bytes/2**30:.2f} GiB) "
+            f"fits in free VRAM — pre-loading all {n_groups} groups."
+        )
+        return n_groups
+
+    # How many groups fit?
+    bytes_per_group = dataset_bytes / max(1, n_groups)
+    buf = max(2, int(free // bytes_per_group))
+    logger.info(
+        f"auto_buffer_n_groups: free={free/2**30:.1f} GiB, "
+        f"dataset={dataset_bytes/2**30:.2f} GiB → buffer={buf} groups"
+    )
+    return buf
+
+
 _PER_ITER_VARS: t.FrozenSet[ReconsVar] = frozenset({'positions', 'tilt'})
 
 
@@ -154,6 +253,10 @@ class SolverStates:
 
 
 def run_engine(args: EngineArgs, props: GradientEnginePlan) -> ReconsState:
+    # --- Optimization 3: claim 80% of GPU memory before JAX preallocates ---
+    if 'XLA_PYTHON_CLIENT_MEM_FRACTION' not in os.environ:
+        os.environ['XLA_PYTHON_CLIENT_MEM_FRACTION'] = str(_GPU_MEM_TARGET)
+
     import jax
     import jax.numpy
     from optax.tree_utils import tree_zeros_like
@@ -183,7 +286,17 @@ def run_engine(args: EngineArgs, props: GradientEnginePlan) -> ReconsState:
     }
     # shuffle_groups defaults to True for sparse groups, False for compact groups
     shuffle_groups = process_flag(props.shuffle_groups or not props.compact)
-    groups = GroupManager(state.scan, props.grouping, props.compact, seed)
+
+    # --- Optimization 1: VRAM-aware auto-grouping ---
+    grouping = props.grouping
+    if grouping is None:
+        grouping = auto_grouping(state, props.probe_modes, dtype)
+    groups = GroupManager(state.scan, grouping, props.compact, seed)
+
+    # --- Optimization 2: auto-size pattern prefetch buffer ---
+    buffer_n_groups = props.buffer_n_groups
+    if buffer_n_groups <= 2:  # only override when user hasn't explicitly tuned it
+        buffer_n_groups = auto_buffer_n_groups(patterns, len(groups), grouping)
 
     observer.init_engine(
         state, recons_name=args['recons_name'],
@@ -196,7 +309,7 @@ def run_engine(args: EngineArgs, props: GradientEnginePlan) -> ReconsState:
     # runs rescaling
     rescale_factors = []
     for (group_i, (group, group_patterns)) in enumerate(stream_patterns(groups.iter(state.scan),
-                                                                        patterns, xp=xp, buf_n=props.buffer_n_groups)):
+                                                                        patterns, xp=xp, buf_n=buffer_n_groups)):
         group_rescale_factors = dry_run(state, group, propagators, group_patterns, xp=xp, dtype=dtype)
         rescale_factors.append(group_rescale_factors)
 
@@ -216,6 +329,9 @@ def run_engine(args: EngineArgs, props: GradientEnginePlan) -> ReconsState:
 
     #with jax.profiler.trace("/tmp/jax-trace", create_perfetto_link=True):
     for i in range(1, props.niter+1):
+        # Re-evaluate buffer size each iteration in case free memory changed
+        if props.buffer_n_groups <= 2:
+            buffer_n_groups = auto_buffer_n_groups(patterns, len(groups), grouping)
         state.iter.engine_iter = i
         state.iter.total_iter = start_i + i
 
@@ -241,7 +357,7 @@ def run_engine(args: EngineArgs, props: GradientEnginePlan) -> ReconsState:
         losses = []
 
         for (group_i, (group, group_patterns)) in enumerate(stream_patterns(groups.iter(state.scan, i, iter_shuffle_groups),
-                                                                            patterns, xp=xp, buf_n=props.buffer_n_groups)):
+                                                                            patterns, xp=xp, buf_n=buffer_n_groups)):
             (state, loss, iter_grads, solver_states) = run_group(
                 state, group=group, vars=iter_vars,
                 noise_model=noise_model,

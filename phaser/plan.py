@@ -55,9 +55,21 @@ class EnginePlan(Dataclass, kw_only=True):
 
     niter: int = 10
     grouping: t.Optional[int] = None
+    """
+    Number of scan positions per minibatch. ``None`` (default) auto-selects
+    the largest grouping that keeps live tensors for one group within 80 %
+    of available GPU memory (requires JAX with a GPU backend).
+    """
     compact: bool = False
     shuffle_groups: t.Optional[FlagLike] = None
     buffer_n_groups: int = 2
+    """
+    Number of pattern groups to prefetch onto the GPU while the current
+    group is being processed. The default of ``2`` triggers automatic
+    sizing: if the full dataset fits in remaining GPU VRAM the engine
+    pre-loads all groups; otherwise it buffers as many as will fit.
+    Set to an explicit value > 2 to override.
+    """
 
     update_probe: FlagLike = True
     update_object: FlagLike = True
