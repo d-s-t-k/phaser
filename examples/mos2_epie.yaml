@@ -1,6 +1,6 @@
 ---
 name: "mos2_epie"
-backend: cupy
+backend: jax
 
 # raw data source
 raw_data:
